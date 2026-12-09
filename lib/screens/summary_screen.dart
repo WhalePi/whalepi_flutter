@@ -1,11 +1,13 @@
 import 'dart:async';
 
+import 'package:clock/clock.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 
 import '../main.dart';
 import '../models/pamguard_summary.dart';
 import '../models/whalepi_status.dart';
+import '../services/app_settings.dart';
 import '../services/bluetooth_le_service.dart';
 import '../services/mock_bluetooth_service.dart';
 
@@ -20,6 +22,11 @@ class SummaryScreen extends StatefulWidget {
   final PamGuardSummary? initialSummary;
   final Stream<WhalePiStatus>? statusStream;
 
+  /// True while the parent is still handling a previous exchange (e.g. the
+  /// status request it sends after each summary). Auto-refresh skips a tick
+  /// rather than send a summary request into the middle of it.
+  final bool Function()? isBusy;
+
   const SummaryScreen({
     super.key,
     this.device,
@@ -29,6 +36,7 @@ class SummaryScreen extends StatefulWidget {
     required this.summaryStream,
     this.initialSummary,
     this.statusStream,
+    this.isBusy,
   });
 
   @override
@@ -45,8 +53,28 @@ class _SummaryScreenState extends State<SummaryScreen>
   Timer? _commandTimer;
   bool _isSending = false;
   DateTime? _lastUpdate;
-  bool _autoRefresh = false;
+  // Auto-refresh starts on, so a fresh connection shows live data straight
+  // away without the user having to find the AUTO button.
+  bool _autoRefresh = true;
   Timer? _pollTimer;
+  Duration? _pollTimerInterval;
+  bool _wasConnected = false;
+
+  // Set when an auto-refresh summary request goes out, cleared when the
+  // summary arrives, so slow responses don't pile up requests behind them.
+  DateTime? _awaitingSummaryUntil;
+  static const _summaryResponseTimeout = Duration(seconds: 4);
+
+  // The most recent summary whose GPS reported OK. PAMGuard's GPS updates
+  // more slowly than we poll, so summaries in between often carry no fix.
+  GpsSummary? _lastGoodGps;
+  DateTime? _lastGoodGpsAt;
+  Timer? _gpsHoldTimer;
+
+  /// Pane the user has tapped to reorder, or null.
+  String? _selectedSection;
+
+  final AppSettings _settings = AppSettings.instance;
 
   bool get _isConnected => widget.isTestMode
       ? (widget.mockService?.isConnected ?? false)
@@ -56,16 +84,31 @@ class _SummaryScreenState extends State<SummaryScreen>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _settings.addListener(_onSettingsChanged);
     _summary = widget.initialSummary;
     if (_summary != null) {
       _lastUpdate = DateTime.now();
+      _noteGps(_summary!);
     }
     _summarySubscription = widget.summaryStream.listen((summary) {
+      if (!mounted) return;
+      _awaitingSummaryUntil = null;
       setState(() {
         _summary = summary;
         _lastUpdate = DateTime.now();
+        _noteGps(summary);
       });
     });
+
+    _wasConnected = _isConnected;
+    if (_autoRefresh) {
+      _startPolling();
+      if (_wasConnected) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _pollNow();
+        });
+      }
+    }
 
     if (widget.statusStream != null) {
       _statusSubscription = widget.statusStream!.listen((status) {
@@ -106,18 +149,79 @@ class _SummaryScreenState extends State<SummaryScreen>
       setState(() {
         _summary = widget.initialSummary;
         _lastUpdate = DateTime.now();
+        _noteGps(_summary!);
       });
     }
+
+    // The parent rebuilds when the link comes up: ask for a summary at once
+    // rather than wait for the next poll tick.
+    final connected = _isConnected;
+    if (connected && !_wasConnected && _autoRefresh) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _pollNow();
+      });
+    }
+    _wasConnected = connected;
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _settings.removeListener(_onSettingsChanged);
     _pollTimer?.cancel();
+    _gpsHoldTimer?.cancel();
     _summarySubscription?.cancel();
     _statusSubscription?.cancel();
     _commandTimer?.cancel();
     super.dispose();
+  }
+
+  void _onSettingsChanged() {
+    if (!mounted) return;
+    if (_pollTimer != null && _pollTimerInterval != _settings.pollInterval) {
+      _startPolling();
+    }
+    // GPS timeout or pane order may have changed.
+    setState(() {});
+    _scheduleGpsHoldExpiry();
+  }
+
+  void _noteGps(PamGuardSummary summary) {
+    if (summary.gps.status.toLowerCase() == 'ok') {
+      _lastGoodGps = summary.gps;
+      _lastGoodGpsAt = clock.now();
+    }
+    _scheduleGpsHoldExpiry();
+  }
+
+  /// Rebuilds when the held fix expires, so the warning appears on time even
+  /// if no further summaries arrive.
+  void _scheduleGpsHoldExpiry() {
+    _gpsHoldTimer?.cancel();
+    final at = _lastGoodGpsAt;
+    if (at == null) return;
+    final remaining = at.add(_settings.gpsTimeout).difference(clock.now());
+    if (remaining.isNegative) return;
+    _gpsHoldTimer = Timer(remaining + const Duration(milliseconds: 50), () {
+      if (mounted) setState(() {});
+    });
+  }
+
+  /// The GPS to show, and how old it is if it was held over from an earlier
+  /// summary because the current one has no fix.
+  ({GpsSummary gps, Duration? heldFor}) _displayGps() {
+    final current = _summary!.gps;
+    if (current.status.toLowerCase() == 'ok') {
+      return (gps: current, heldFor: null);
+    }
+    final at = _lastGoodGpsAt;
+    if (_lastGoodGps != null && at != null) {
+      final age = clock.now().difference(at);
+      if (age <= _settings.gpsTimeout) {
+        return (gps: _lastGoodGps!, heldFor: age);
+      }
+    }
+    return (gps: current, heldFor: null);
   }
 
   @override
@@ -135,7 +239,7 @@ class _SummaryScreenState extends State<SummaryScreen>
       _autoRefresh = !_autoRefresh;
     });
     if (_autoRefresh) {
-      _sendCommand('summary'); // immediate first request
+      _pollNow(); // immediate first request
       _startPolling();
     } else {
       _stopPolling();
@@ -144,16 +248,25 @@ class _SummaryScreenState extends State<SummaryScreen>
 
   void _startPolling() {
     _pollTimer?.cancel();
-    _pollTimer = Timer.periodic(const Duration(seconds: 5), (_) {
-      if (_isConnected && !_isSending) {
-        _sendCommand('summary');
-      }
-    });
+    final interval = _settings.pollInterval;
+    _pollTimerInterval = interval;
+    _pollTimer = Timer.periodic(interval, (_) => _pollNow());
   }
 
   void _stopPolling() {
     _pollTimer?.cancel();
     _pollTimer = null;
+    _pollTimerInterval = null;
+  }
+
+  /// Sends an auto-refresh summary request unless one is already in flight.
+  void _pollNow() {
+    if (!_isConnected || _isSending) return;
+    if (widget.isBusy?.call() ?? false) return;
+    final waitUntil = _awaitingSummaryUntil;
+    if (waitUntil != null && DateTime.now().isBefore(waitUntil)) return;
+    _awaitingSummaryUntil = DateTime.now().add(_summaryResponseTimeout);
+    _sendCommand('summary');
   }
 
   Future<void> _sendCommand(String command) async {
@@ -174,7 +287,7 @@ class _SummaryScreenState extends State<SummaryScreen>
     } else {
       await widget.bluetoothService?.sendString(command);
     }
-    setState(() => _isSending = false);
+    if (mounted) setState(() => _isSending = false);
   }
 
   @override
@@ -310,105 +423,108 @@ class _SummaryScreenState extends State<SummaryScreen>
   /// orientation so iPad Split View slices behave sensibly too.
   static const double _twoColumnBreakpoint = 900;
 
-  /// The module panes in display order, without spacing between them.
+  /// The module panes in the user's chosen order, without spacing between
+  /// them.
   ///
   /// Each pane carries a rough count of the content rows it renders, which the
   /// two-column layout uses to keep the columns a similar length.
   List<({int rows, Widget card})> _summarySections() {
     final recorder = _summary!.recorder;
-    return [
-      // Sound Acquisition
-      (
+    final gps = _displayGps();
+    final panes = <String, ({int rows, String title, Widget child})>{
+      'acquisition': (
         rows: _summary!.audioChannels.isEmpty
             ? 1
             : _summary!.audioChannels.length * 2,
-        card: _SectionCard(
-          title: 'Sound Acquisition',
-          child: Column(
-            children: [
-              for (final ch in _summary!.audioChannels) ...[
-                _AudioChannelRow(channel: ch),
-                if (ch != _summary!.audioChannels.last)
-                  const SizedBox(height: 8),
-              ],
-              if (_summary!.audioChannels.isEmpty)
-                const Text(
-                  'No audio data',
-                  style: TextStyle(
-                    fontFamily: 'monospace',
-                    color: TerminalColors.grey,
-                  ),
-                ),
+        title: 'Sound Acquisition',
+        child: Column(
+          children: [
+            for (final ch in _summary!.audioChannels) ...[
+              _AudioChannelRow(channel: ch),
+              if (ch != _summary!.audioChannels.last) const SizedBox(height: 8),
             ],
-          ),
-        ),
-      ),
-
-      // Sound Recorder
-      (
-        rows: recorder.fileName.isNotEmpty ? 4 : 3,
-        card: _SectionCard(
-          title: 'Sound Recorder',
-          child: _RecorderSection(recorder: recorder),
-        ),
-      ),
-
-      // GPS
-      (
-        rows: 3,
-        card: _SectionCard(
-          title: 'GPS',
-          child: _GpsSection(gps: _summary!.gps),
-        ),
-      ),
-
-      // NMEA
-      if (_summary!.nmeaSentence.isNotEmpty)
-        (
-          rows: 1,
-          card: _SectionCard(
-            title: 'NMEA',
-            child: Text(
-              _summary!.nmeaSentence,
-              style: const TextStyle(
-                fontFamily: 'monospace',
-                fontSize: 11,
-                color: TerminalColors.text,
+            if (_summary!.audioChannels.isEmpty)
+              const Text(
+                'No audio data',
+                style: TextStyle(
+                  fontFamily: 'monospace',
+                  color: TerminalColors.grey,
+                ),
               ),
-            ),
-          ),
-        ),
-
-      // Analog Sensors
-      if (_summary!.analogSensors.isNotEmpty)
-        (
-          rows: _summary!.analogSensors.length,
-          card: _SectionCard(
-            title: 'Analog Sensors',
-            child: Column(
-              children: _summary!.analogSensors.map((sensor) {
-                return _AnalogSensorRow(sensor: sensor);
-              }).toList(),
-            ),
-          ),
-        ),
-
-      // Pi Temperature
-      (
-        rows: 1,
-        card: _SectionCard(
-          title: 'Pi Temperature',
-          child: _TemperatureBar(temperature: _summary!.piTemperature),
+          ],
         ),
       ),
-
-      // Database
+      'recorder': (
+        rows: recorder.fileName.isNotEmpty ? 4 : 3,
+        title: 'Sound Recorder',
+        child: _RecorderSection(recorder: recorder),
+      ),
+      'gps': (
+        rows: gps.heldFor != null ? 4 : 3,
+        title: 'GPS',
+        child: _GpsSection(gps: gps.gps, heldFor: gps.heldFor),
+      ),
+      if (_summary!.nmeaSentence.isNotEmpty)
+        'nmea': (
+          rows: 1,
+          title: 'NMEA',
+          child: Text(
+            _summary!.nmeaSentence,
+            style: const TextStyle(
+              fontFamily: 'monospace',
+              fontSize: 11,
+              color: TerminalColors.text,
+            ),
+          ),
+        ),
+      if (_summary!.analogSensors.isNotEmpty)
+        'analog': (
+          rows: _summary!.analogSensors.length,
+          title: 'Analog Sensors',
+          child: Column(
+            children: _summary!.analogSensors.map((sensor) {
+              return _AnalogSensorRow(sensor: sensor);
+            }).toList(),
+          ),
+        ),
+      'temperature': (
+        rows: 1,
+        title: 'Pi Temperature',
+        child: _TemperatureBar(temperature: _summary!.piTemperature),
+      ),
       if (_summary!.database != null)
-        (
+        'database': (
           rows: 3,
+          title: 'PAMGuard Database',
+          child: _DatabaseSection(database: _summary!.database!),
+        ),
+    };
+
+    final visible = [
+      for (final id in _settings.sectionOrder)
+        if (panes.containsKey(id)) id,
+    ];
+    return [
+      for (var i = 0; i < visible.length; i++)
+        (
+          rows: panes[visible[i]]!.rows,
           card: _SectionCard(
-            title: 'PAMGuard Database',
-            child: _DatabaseSection(database: _summary!.database!),
+            key: ValueKey('section-${visible[i]}'),
+            title: panes[visible[i]]!.title,
+            selected: _selectedSection == visible[i],
+            onTap: () => setState(() {
+              _selectedSection = _selectedSection == visible[i]
+                  ? null
+                  : visible[i];
+            }),
+            onMoveUp: i > 0
+                ? () => _settings.moveSection(visible[i], -1, visible)
+                : null,
+            onMoveDown: i < visible.length - 1
+                ? () => _settings.moveSection(visible[i], 1, visible)
+                : null,
+            onDone: () => setState(() => _selectedSection = null),
+            child: panes[visible[i]]!.child,
           ),
         ),
     ];
@@ -668,47 +784,125 @@ class _CommandButton extends StatelessWidget {
   }
 }
 
-// Section card widget
+// Section card widget. Tapping it selects it for reordering, which shows
+// move up / move down controls in its title bar.
 class _SectionCard extends StatelessWidget {
   final String title;
   final Widget child;
+  final bool selected;
+  final VoidCallback? onTap;
+  final VoidCallback? onMoveUp;
+  final VoidCallback? onMoveDown;
+  final VoidCallback? onDone;
 
-  const _SectionCard({required this.title, required this.child});
+  const _SectionCard({
+    super.key,
+    required this.title,
+    required this.child,
+    this.selected = false,
+    this.onTap,
+    this.onMoveUp,
+    this.onMoveDown,
+    this.onDone,
+  });
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      decoration: BoxDecoration(
-        border: Border.all(
-          color: TerminalColors.primary.withValues(alpha: 0.4),
+    final borderColor = selected
+        ? TerminalColors.yellow
+        : TerminalColors.primary.withValues(alpha: 0.4);
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: onTap,
+      child: Container(
+        decoration: BoxDecoration(
+          border: Border.all(color: borderColor, width: selected ? 2 : 1),
+          color: TerminalColors.surface,
         ),
-        color: TerminalColors.surface,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              decoration: BoxDecoration(
+                border: Border(bottom: BorderSide(color: borderColor)),
+              ),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      title,
+                      style: TextStyle(
+                        fontFamily: 'monospace',
+                        fontWeight: FontWeight.bold,
+                        color: selected
+                            ? TerminalColors.yellow
+                            : TerminalColors.primary,
+                        fontSize: 12,
+                      ),
+                    ),
+                  ),
+                  if (selected) ...[
+                    _HeaderIconButton(
+                      icon: Icons.arrow_upward,
+                      tooltip: 'Move up',
+                      onPressed: onMoveUp,
+                    ),
+                    const SizedBox(width: 12),
+                    _HeaderIconButton(
+                      icon: Icons.arrow_downward,
+                      tooltip: 'Move down',
+                      onPressed: onMoveDown,
+                    ),
+                    const SizedBox(width: 12),
+                    _HeaderIconButton(
+                      icon: Icons.check,
+                      tooltip: 'Done',
+                      onPressed: onDone,
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            Padding(padding: const EdgeInsets.all(12), child: child),
+          ],
+        ),
       ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Container(
-            width: double.infinity,
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-            decoration: BoxDecoration(
-              border: Border(
-                bottom: BorderSide(
-                  color: TerminalColors.primary.withValues(alpha: 0.4),
-                ),
-              ),
-            ),
-            child: Text(
-              title,
-              style: const TextStyle(
-                fontFamily: 'monospace',
-                fontWeight: FontWeight.bold,
-                color: TerminalColors.primary,
-                fontSize: 12,
-              ),
-            ),
+    );
+  }
+}
+
+/// A compact icon button that fits the section title bar without making it
+/// taller, so selecting a pane doesn't shift the layout.
+class _HeaderIconButton extends StatelessWidget {
+  final IconData icon;
+  final String tooltip;
+  final VoidCallback? onPressed;
+
+  const _HeaderIconButton({
+    required this.icon,
+    required this.tooltip,
+    this.onPressed,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Tooltip(
+      message: tooltip,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: onPressed,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 4),
+          child: Icon(
+            icon,
+            size: 16,
+            color: onPressed != null
+                ? TerminalColors.yellow
+                : TerminalColors.grey,
           ),
-          Padding(padding: const EdgeInsets.all(12), child: child),
-        ],
+        ),
       ),
     );
   }
@@ -1006,7 +1200,10 @@ class _RecorderSection extends StatelessWidget {
 class _GpsSection extends StatelessWidget {
   final GpsSummary gps;
 
-  const _GpsSection({required this.gps});
+  /// Set when [gps] is the last good fix held over from an earlier summary.
+  final Duration? heldFor;
+
+  const _GpsSection({required this.gps, this.heldFor});
 
   @override
   Widget build(BuildContext context) {
@@ -1133,6 +1330,17 @@ class _GpsSection extends StatelessWidget {
             _HeadingIndicator(heading: gps.headingDeg),
           ],
         ),
+        if (heldFor != null) ...[
+          const SizedBox(height: 8),
+          Text(
+            'Last fix ${heldFor!.inSeconds}s ago',
+            style: const TextStyle(
+              fontFamily: 'monospace',
+              fontSize: 11,
+              color: TerminalColors.textDim,
+            ),
+          ),
+        ],
       ],
     );
   }
@@ -1175,7 +1383,7 @@ class _AnalogSensorRow extends StatelessWidget {
           ),
         ),
         Text(
-          'val: ${sensor.calibratedValue.toStringAsFixed(4)}',
+          'val: ${sensor.formattedValue}',
           style: const TextStyle(
             fontFamily: 'monospace',
             fontSize: 12,

@@ -98,6 +98,19 @@ class AnalogSensorData {
     this.calibratedValue = 0.0,
     this.voltage = 0.0,
   });
+
+  String get formattedValue => formatValue(calibratedValue);
+
+  /// Three significant figures, or the nearest whole number once the value
+  /// reaches 1000 (where three figures would mean exponent notation).
+  static String formatValue(double value) {
+    if (!value.isFinite) return value.toString();
+    final sig3 = value.toStringAsPrecision(3);
+    if (double.parse(sig3).abs() >= 1000) {
+      return value.round().toString();
+    }
+    return sig3;
+  }
 }
 
 /// PAMGuard database summary
@@ -299,9 +312,7 @@ class PamGuardSummary {
         if (sysTimeMatch != null) {
           final timeStr = sysTimeMatch.group(1)?.trim();
           if (timeStr != null) {
-            pamGuardTime = DateTime.tryParse(
-              timeStr.replaceAll(' ', 'T'),
-            );
+            pamGuardTime = DateTime.tryParse(timeStr.replaceAll(' ', 'T'));
           }
         }
       }
@@ -317,10 +328,8 @@ class PamGuardSummary {
         final dbName = _extractTag(dbData, 'DBNAME') ?? '';
         final autoCommit =
             int.tryParse(_extractTag(dbData, 'AUTOCOMMIT') ?? '0') ?? 0;
-        final writes =
-            int.tryParse(_extractTag(dbData, 'WRITES') ?? '0') ?? 0;
-        final fails =
-            int.tryParse(_extractTag(dbData, 'FAILS') ?? '0') ?? 0;
+        final writes = int.tryParse(_extractTag(dbData, 'WRITES') ?? '0') ?? 0;
+        final fails = int.tryParse(_extractTag(dbData, 'FAILS') ?? '0') ?? 0;
         database = DatabaseSummary(
           dbName: dbName,
           autoCommit: autoCommit,

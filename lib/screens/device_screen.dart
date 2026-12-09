@@ -11,6 +11,7 @@ import '../models/pamguard_summary.dart';
 import '../models/whalepi_status.dart';
 import '../services/bluetooth_le_service.dart';
 import '../services/mock_bluetooth_service.dart';
+import 'settings_screen.dart';
 import 'summary_screen.dart';
 
 enum LineEnding {
@@ -274,6 +275,11 @@ class _DeviceScreenState extends State<DeviceScreen> {
     if (!_isConnected) return;
     _awaitingStatus = true;
     _statusBuffer.clear();
+    // Give up if no reply arrives, so a missed status response can't swallow
+    // later summaries or hold off auto-refresh. Any reply data resets this to
+    // the usual short debounce.
+    _statusDebounce?.cancel();
+    _statusDebounce = Timer(const Duration(seconds: 3), _tryParseStatus);
     if (_isTestMode) {
       await _mockService?.sendString('status');
     } else {
@@ -488,7 +494,17 @@ class _DeviceScreenState extends State<DeviceScreen> {
             ),
           ],
         ),
-        actions: _currentTab == 1 ? _buildTerminalActions() : null,
+        actions: [
+          if (_currentTab == 1) ..._buildTerminalActions(),
+          IconButton(
+            icon: const Icon(Icons.tune),
+            tooltip: 'App Settings',
+            onPressed: () => Navigator.push(
+              context,
+              MaterialPageRoute(builder: (_) => const SettingsScreen()),
+            ),
+          ),
+        ],
       ),
       body: Column(
         children: [
@@ -507,6 +523,8 @@ class _DeviceScreenState extends State<DeviceScreen> {
                   summaryStream: _summaryController.stream,
                   initialSummary: _lastSummary,
                   statusStream: _statusController.stream,
+                  isBusy: () =>
+                      _awaitingStatus || (_summaryDebounce?.isActive ?? false),
                 ),
                 // Terminal tab
                 _buildTerminalView(),
