@@ -1,8 +1,13 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
+
+import 'package:device_info_plus/device_info_plus.dart';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
+import 'package:permission_handler/permission_handler.dart';
 
 /// Callback types for BLE events
 typedef OnDataReceived = void Function(Uint8List data);
@@ -89,11 +94,107 @@ class BluetoothLeService {
   }
 
   /// Start scanning for BLE devices
-  Stream<List<ScanResult>> startScan({
+  /// Starts a scan. Results arrive on [scanResults].
+  ///
+  /// Completes once the scan is running, and throws if the platform refuses
+  /// it (missing permission, Location off on older Android, adapter off), so
+  /// callers can tell the user rather than show an empty list.
+  Future<void> startScan({
     Duration timeout = const Duration(seconds: 10),
-  }) {
-    FlutterBluePlus.startScan(timeout: timeout, androidUsesFineLocation: true);
-    return FlutterBluePlus.scanResults;
+  }) async {
+    if (!Platform.isAndroid) {
+      await FlutterBluePlus.startScan(timeout: timeout);
+      return;
+    }
+
+    // Android 12+ needs only the "Nearby devices" permission (the manifest
+    // marks BLUETOOTH_SCAN neverForLocation). Android 11 and older also need
+    // location permission and the Location switch on, which the plugin checks.
+    // Some Android 12+ builds (e.g. the SailProof tablet's Android 13) still
+    // pause every scan while the Location switch is off; see
+    // [isLocationSwitchOff], which the UI uses to warn about that.
+    final modern = await androidSdkInt() >= 31;
+    await FlutterBluePlus.startScan(
+      timeout: timeout,
+      androidUsesFineLocation: false,
+      androidCheckLocationServices: !modern,
+      // Legacy advertising only. The WhalePi's BlueZ uses legacy adverts,
+      // and some budget chipsets return nothing for extended-advert scans.
+      androidLegacy: true,
+    );
+  }
+
+  /// True on Android 12+ when the system Location switch is off.
+  ///
+  /// Android's Bluetooth stack then pauses app scans ("Ignore start scan in
+  /// location-off" in logcat) even with the neverForLocation flag and even
+  /// for filtered scans: the scan starts without error but reports nothing
+  /// until Location is turned on, when it resumes by itself. Android 11 and
+  /// older refuse the scan outright instead, which surfaces as an error.
+  static Future<bool> isLocationSwitchOff() async {
+    if (!Platform.isAndroid || await androidSdkInt() < 31) return false;
+    return !(await Permission.location.serviceStatus.isEnabled);
+  }
+
+  static const _systemSettings = MethodChannel('whalepi/system_settings');
+
+  /// Opens the system Location settings page (Android only).
+  static Future<void> openLocationSettings() async {
+    try {
+      await _systemSettings.invokeMethod<bool>('openLocationSettings');
+    } on PlatformException catch (e) {
+      debugPrint('openLocationSettings failed: $e');
+    } on MissingPluginException {
+      // Not Android.
+    }
+  }
+
+  /// Current scan results, updated as devices are seen.
+  Stream<List<ScanResult>> get scanResults => FlutterBluePlus.scanResults;
+
+  static int? _androidSdk;
+
+  /// Android API level (e.g. 33 for Android 13). 0 on other platforms.
+  static Future<int> androidSdkInt() async {
+    if (!Platform.isAndroid) return 0;
+    return _androidSdk ??=
+        (await DeviceInfoPlugin().androidInfo).version.sdkInt;
+  }
+
+  /// True if [result] looks like a WhalePi: it advertises the Nordic UART
+  /// service the WhalePi uses, or carries the WhalePi name.
+  static bool isWhalePi(ScanResult result) {
+    final ad = result.advertisementData;
+    if (ad.serviceUuids.contains(BleUartUuids.nordicUart)) return true;
+    final name = ad.advName.isNotEmpty
+        ? ad.advName
+        : result.device.platformName;
+    return name.toLowerCase().contains('whalepi');
+  }
+
+  /// A message for the user explaining why a scan could not start.
+  static String describeScanError(Object error) {
+    final text = switch (error) {
+      FlutterBluePlusException(:final description) =>
+        description ?? error.toString(),
+      PlatformException(:final message) => message ?? error.code,
+      _ => error.toString(),
+    };
+    final lower = text.toLowerCase();
+    if (lower.contains('location services')) {
+      return 'Turn on Location in system settings. Android 11 and older '
+          'need it on to scan for Bluetooth devices.';
+    }
+    if (lower.contains('permission')) {
+      return Platform.isAndroid
+          ? 'WhalePi needs the "Nearby devices" permission (or Location on '
+                'Android 11 and older) to scan. Allow it in app settings.'
+          : 'WhalePi needs Bluetooth permission. Allow it in Settings.';
+    }
+    if (lower.contains('turned on') || lower.contains('adapter')) {
+      return 'Bluetooth is off. Turn it on and scan again.';
+    }
+    return 'Scan failed: $text';
   }
 
   /// Stop scanning
