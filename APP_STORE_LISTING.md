@@ -36,6 +36,19 @@ recording status, audio levels, GPS and temperature, and start or stop
 recording from your phone.
 ```
 
+## What's New in This Version (4000 chars max)
+
+Version 1.1.0 (build 4):
+
+```
+- Live updates start automatically: the Summary begins refreshing as soon as you connect.
+- New Settings screen: choose how often the summary refreshes (as often as once a second) and how long a GPS fix is held before a warning shows.
+- Arrange the summary your way: tap a pane, then move it up or down. Your order is remembered.
+- Steadier GPS: the last good fix stays on screen between position updates instead of flashing a warning.
+- Clearer sensor readings: analog sensor values are shown to 3 significant figures.
+- More reliable device search, with a clear message and a shortcut to Settings if Bluetooth permission is turned off.
+```
+
 ## Description (4000 chars max)
 
 ```
